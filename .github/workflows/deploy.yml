@@ -1,0 +1,157 @@
+# MEXC webhook bot: test on every push / PR; deploy to the same EC2 Docker host as futures-bot
+# on every push to main (or manually).
+#
+# Runs side by side with the existing futures-bot. Everything is kept separate so neither
+# deploy can touch the other:
+#   folder     /opt/mexc-bot        (futures-bot: /opt/trading-bot)
+#   container  mexc-bot             (futures-bot: futures-bot)
+#   image tag  mexc-bot:latest      (futures-bot: futures-bot:latest)
+#   compose    project "mexc-bot"   (so --remove-orphans never removes futures-bot)
+#   port       127.0.0.1:8081       (put your reverse proxy / HTTPS in front of it)
+#
+# Repository settings -> Secrets and variables -> Actions (secrets are per repo, so add them
+# to THIS repo too, or make them organization secrets):
+#   secrets.DEPLOY_SSH_KEY      same private SSH key used by the futures-bot repo (required)
+#   secrets.DEPLOY_KNOWN_HOSTS  output of `ssh-keyscan <host>` (recommended)
+#   vars.DEPLOY_HOST            server address        (default 54.238.16.177)
+#   vars.DEPLOY_USER            SSH user              (default ubuntu)
+#   vars.DEPLOY_PATH            app folder on server  (default /opt/mexc-bot)
+#
+# The bot's .env (MEXC keys, WEBHOOK_SECRET, DRY_RUN ...) lives ONLY on the server in DEPLOY_PATH;
+# it is never stored in GitHub and the deploy never overwrites it. See .env.example.
+name: CI / Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      packages: write   # push the image to ghcr.io (and let the server pull it)
+    # never run two deploys of THIS bot at once; own group, so it doesn't queue behind futures-bot
+    concurrency:
+      group: deploy-production-mexc-bot
+      cancel-in-progress: false
+    env:
+      DEPLOY_HOST: ${{ vars.DEPLOY_HOST || '54.238.16.177' }}
+      DEPLOY_USER: ${{ vars.DEPLOY_USER || 'ubuntu' }}
+      DEPLOY_PATH: ${{ vars.DEPLOY_PATH || '/opt/mexc-bot' }}
+      CONTAINER: mexc-bot
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure SSH
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          [ -n "$SSH_KEY" ] || { echo "::error::secret DEPLOY_SSH_KEY is not set in this repository"; exit 1; }
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          if ! ssh-keygen -y -P '' -f ~/.ssh/id_deploy > ~/.ssh/id_deploy.pub 2> /tmp/keyerr; then
+            echo "::error::DEPLOY_SSH_KEY cannot be loaded ($(cat /tmp/keyerr)). Paste the whole PRIVATE key incl. the BEGIN/END lines; it must have no passphrase."
+            exit 1
+          fi
+          echo "Deploy key fingerprint: $(ssh-keygen -lf ~/.ssh/id_deploy.pub)"
+          if [ -n "$KNOWN_HOSTS" ]; then
+            printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            echo "::warning::DEPLOY_KNOWN_HOSTS not set; trusting the host key scanned now"
+            if ! ssh-keyscan -T 15 "$DEPLOY_HOST" > ~/.ssh/known_hosts 2>/dev/null || [ ! -s ~/.ssh/known_hosts ]; then
+              echo "::error::Cannot reach $DEPLOY_HOST on port 22. Check DEPLOY_HOST, the server firewall (SSH from GitHub) and that the server is running."
+              exit 1
+            fi
+          fi
+          printf 'Host deploy\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id_deploy\n  IdentitiesOnly yes\n  BatchMode yes\n  ServerAliveInterval 30\n' \
+            "$DEPLOY_HOST" "$DEPLOY_USER" > ~/.ssh/config
+
+      - name: Upload code
+        run: |
+          ssh deploy "sudo mkdir -p '$DEPLOY_PATH' && sudo chown \$(id -u):\$(id -g) '$DEPLOY_PATH'"
+          # excluded paths are also protected from --delete, so the server's .env and data stay put
+          rsync -az --delete \
+            --exclude '.git/' --exclude '.github/' --exclude '.env' --exclude 'data/' --exclude 'logs/' \
+            --exclude '.venv/' --exclude '__pycache__/' --exclude '.pytest_cache/' --exclude 'tests/' \
+            ./ "deploy:$DEPLOY_PATH/"
+
+      - name: Detect server architecture
+        id: arch
+        run: |
+          case "$(ssh deploy uname -m)" in
+            x86_64)        echo "platform=linux/amd64" >> "$GITHUB_OUTPUT" ;;
+            aarch64|arm64) echo "platform=linux/arm64" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::unsupported server architecture"; exit 1 ;;
+          esac
+
+      - name: Set up QEMU (ARM servers only)
+        if: steps.arch.outputs.platform == 'linux/arm64'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Build and push image
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform "${{ steps.arch.outputs.platform }}" \
+            -t "ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA" -t "ghcr.io/${GITHUB_REPOSITORY,,}:latest" --push .
+
+      - name: Pull image on server
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GH_TOKEN" | ssh deploy "set -e
+            trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+            docker login ghcr.io -u '$GITHUB_ACTOR' --password-stdin >/dev/null
+            docker pull -q '$IMAGE:$GITHUB_SHA'
+            docker tag '$IMAGE:$GITHUB_SHA' mexc-bot:latest
+            docker rmi '$IMAGE:$GITHUB_SHA' >/dev/null"
+
+      - name: Restart container
+        run: |
+          ssh deploy "DEPLOY_PATH='$DEPLOY_PATH' CONTAINER='$CONTAINER' bash -s" <<'EOF'
+          set -euo pipefail
+          cd "$DEPLOY_PATH"
+          if [ ! -f .env ]; then
+            echo "::error::$DEPLOY_PATH/.env is missing on the server - create it once (see .env.example)"; exit 1
+          fi
+          mkdir -p data
+          # -p pins the compose project, so --remove-orphans only ever touches mexc-bot containers
+          docker compose -p mexc-bot up -d --no-build --remove-orphans
+          # dangling images only; the futures-bot:latest and mexc-bot:latest tags are kept
+          docker image prune -f >/dev/null
+
+          for i in $(seq 1 30); do
+            status="$(docker inspect -f '{{.State.Health.Status}}' "$CONTAINER" 2>/dev/null || echo missing)"
+            [ "$status" = "healthy" ] && { echo "mexc-bot is healthy"; exit 0; }
+            sleep 5
+          done
+          echo "::error::mexc-bot did not become healthy (last status: $status)"
+          docker compose -p mexc-bot logs --tail 80 bot
+          exit 1
+          EOF

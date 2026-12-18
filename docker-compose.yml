@@ -1,0 +1,26 @@
+name: mexc-bot
+
+services:
+  bot:
+    image: mexc-bot:latest
+    container_name: mexc-bot
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      STATE_FILE: /data/state.json   # survives restarts and redeploys
+    volumes:
+      - ./data:/data
+    ports:
+      # localhost only: put your HTTPS reverse proxy in front (TradingView needs port 443/80)
+      - "127.0.0.1:8081:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
